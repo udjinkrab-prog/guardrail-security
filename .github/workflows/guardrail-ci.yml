@@ -1,0 +1,38 @@
+name: GuardRail CI & Self-Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  test-and-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run unit tests
+        run: python -m unittest discover -s mvp/tests -v
+
+      - name: Run GuardRail SARIF & Markdown self-scan
+        run: |
+          python mvp/cli.py scan . --format sarif --output guardrail-report.sarif.json --fail-on none
+          python mvp/cli.py scan . --format md --output guardrail-report.md --fail-on none
+          cat guardrail-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SARIF to GitHub Code Scanning
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: guardrail-report.sarif.json
