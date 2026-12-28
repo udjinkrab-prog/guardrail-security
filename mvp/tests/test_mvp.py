@@ -18,7 +18,15 @@ VENTURE_DIR = MVP_DIR.parent
 if str(VENTURE_DIR) not in sys.path:
     sys.path.insert(0, str(VENTURE_DIR))
 
+from mvp.cli import main as cli_main
 from mvp.evidence import to_html, to_json, to_markdown, to_sarif
+from mvp.pipeline_runner import (
+    filter_and_rank_hot_leads,
+    is_clean_contact_email,
+    is_giant_brand,
+    is_hot_lead,
+    write_hot_leads_markdown,
+)
 from mvp.prospect_audit import ProspectTarget, generate_batch_outreach_packs
 from mvp.scanner import (
     iban_valid,
@@ -145,7 +153,7 @@ class TestEvidenceAndDirectory(unittest.TestCase):
 
             outreach_dir = Path(tmp) / "outreach"
             manifest = generate_batch_outreach_packs(
-                [ProspectTarget(target=str(root), target_type="directory", company_name="AcmeTest")],
+                [ProspectTarget(target=str(root), target_type="directory", company_name="AcmeTest", recipient_hint="cto@acme.test", source_origin="Test")],
                 outreach_dir=outreach_dir,
                 delay_sec=0.0,
             )
@@ -156,8 +164,15 @@ class TestEvidenceAndDirectory(unittest.TestCase):
             email_txt = Path(pack_files["email_draft"]).read_text(encoding="utf-8")
             self.assertIn("REQUIRES HUMAN APPROVAL", email_txt)
             self.assertIn("Dynamic Code Execution via eval()", email_txt)
+            self.assertIn("udjinkrab@gmail.com", email_txt)
             json_txt = Path(pack_files["json"]).read_text(encoding="utf-8")
             self.assertIn("AST-DYN-EXEC", json_txt)
+            action_list = Path(manifest["action_list_path"])
+            self.assertTrue(action_list.exists())
+            action_txt = action_list.read_text(encoding="utf-8")
+            self.assertIn("TOP B2B Prospects Action List", action_txt)
+            self.assertIn("AcmeTest", action_txt)
+            self.assertIn("cto@acme.test", action_txt)
 
     def test_domain_scan_mocked_headers_and_cookies(self) -> None:
         fake_tls = ({"tls_ok": True, "protocol": "TLSv1.3", "days_remaining": 60}, [])
@@ -184,6 +199,75 @@ class TestEvidenceAndDirectory(unittest.TestCase):
         self.assertIn("GDPR-PRIVACY-LINK-MISSING", rules)
         self.assertIn("WEB-MISSING-SECURITY-TXT", rules)
         self.assertTrue(res.metadata["wordpress_detected"])
+
+    def test_domain_scan_js_bundle_leaks_and_wp_user_enum(self) -> None:
+        fake_tls = ({"tls_ok": True, "protocol": "TLSv1.3", "days_remaining": 60}, [])
+        bearer_tok = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9_demo_secret_token_98765"
+        js_secret = "sk-proj-" + "DemoFrontendLeak9876543210abcd"
+
+        def fake_fetch(url: str, timeout: float = 10.0, max_bytes: int = 256_000):
+            if url.endswith("/robots.txt"):
+                return 200, {}, [], "User-agent: *\nAllow: /\n"
+            if url.endswith("/.well-known/security.txt"):
+                return 200, {}, [], "Contact: mailto:sec@wp-agency.example\n"
+            if url.endswith("/static/app.js"):
+                return 200, {}, [], f'const auth = "Bearer {bearer_tok}";\nconst k = "{js_secret}";\n'
+            if url.endswith("/wp-json/wp/v2/users"):
+                return 200, {}, [], json.dumps([{"id": 1, "name": "Admin User", "slug": "admin"}])
+            return (
+                200,
+                {"strict-transport-security": "max-age=31536000"},
+                [],
+                (
+                    "<html><body>wp-content/themes/demo Privacy "
+                    "<script>const api_key = 'live_inline_secret_value_998877';</script>"
+                    "<script src='/static/app.js'></script>"
+                    "<script src='https://cdn.other.example/ignore.js'></script>"
+                    "</body></html>"
+                ),
+            )
+
+        with patch("mvp.scanner._inspect_tls", return_value=fake_tls), patch("mvp.scanner._http_fetch", side_effect=fake_fetch):
+            res = scan_domain("https://wp-agency.example")
+        rules = {f.rule_id for f in res.findings}
+        self.assertIn("WEB-JS-BEARER-LEAK", rules)
+        self.assertIn("SEC-OPENAI-ANTHROPIC-KEY", rules)
+        self.assertIn("SEC-HARDCODED-ASSIGN", rules)
+        self.assertIn("WP-PUBLIC-USER-ENUM", rules)
+        self.assertEqual(res.metadata.get("wp_users_exposed"), 1)
+        self.assertEqual(res.metadata.get("js_bundles_scanned"), ["https://wp-agency.example/static/app.js"])
+
+    def test_pipeline_hot_lead_filtering_and_cli(self) -> None:
+        self.assertTrue(is_giant_brand("Wordfence Security", "https://wordfence.com"))
+        self.assertFalse(is_giant_brand("Makai Labs", "https://makailabs.com"))
+        self.assertTrue(is_clean_contact_email("cto@startup.io"))
+        self.assertFalse(is_clean_contact_email("noreply@startup.io"))
+        self.assertFalse(is_clean_contact_email("abc@o123.ingest.sentry.io"))
+
+        packs = [
+            {"company_name": "LowRiskNoEmail", "risk_score": 11, "findings_count": 3, "severity_counts": {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 1}, "direct_email": ""},
+            {"company_name": "HotNoEmail", "risk_score": 45, "findings_count": 5, "severity_counts": {"CRITICAL": 0, "HIGH": 2, "MEDIUM": 1}, "direct_email": ""},
+            {"company_name": "HotWithEmail", "risk_score": 31, "findings_count": 4, "severity_counts": {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2}, "direct_email": "founder@hot.ai"},
+            {"company_name": "HighOnlyLowScore", "risk_score": 15, "findings_count": 1, "severity_counts": {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 0}, "direct_email": "sec@small.dev"},
+        ]
+        self.assertFalse(is_hot_lead(packs[0], min_risk=25))
+        self.assertTrue(is_hot_lead(packs[3], min_risk=25))
+        ranked = filter_and_rank_hot_leads(packs, min_risk=25)
+        self.assertEqual([p["company_name"] for p in ranked], ["HotWithEmail", "HighOnlyLowScore", "HotNoEmail"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            md_out = write_hot_leads_markdown(ranked, total_scanned=4, min_risk=25, output_path=Path(tmp) / "HOT.md")
+            self.assertIn("HotWithEmail", md_out.read_text(encoding="utf-8"))
+
+            proj = Path(tmp) / "proj"
+            proj.mkdir()
+            (proj / "bad.py").write_text("import os\nos.system('whoami')\n", encoding="utf-8")
+            sarif_out = Path(tmp) / "out.sarif.json"
+            rc_fail = cli_main(["scan", str(proj), "--format", "sarif", "--output", str(sarif_out), "--fail-on", "high"])
+            self.assertEqual(rc_fail, 2)
+            self.assertEqual(json.loads(sarif_out.read_text(encoding="utf-8"))["version"], "2.1.0")
+            rc_ok = cli_main(["scan", str(proj), "--format", "md", "--fail-on", "critical"])
+            self.assertEqual(rc_ok, 0)
 
 
 class TestHttpServerAndWebhook(unittest.TestCase):
