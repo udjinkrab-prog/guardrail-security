@@ -1071,15 +1071,54 @@ def _inspect_tls(host: str, port: int = 443, timeout: float = 8.0) -> tuple[dict
     return info, findings
 
 
-def _http_fetch(url: str, timeout: float = 10.0) -> tuple[int, dict[str, str], list[str], str]:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,text/plain,*/*"})
+def _http_fetch(url: str, timeout: float = 10.0, max_bytes: int = 256_000) -> tuple[int, dict[str, str], list[str], str]:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,application/json,text/javascript,*/*"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         status = int(resp.status)
         headers_lower = {k.lower(): v for k, v in resp.headers.items()}
         set_cookies = resp.headers.get_all("Set-Cookie") or []
-        raw_bytes = resp.read(256_000)
+        raw_bytes = resp.read(max_bytes)
         body = raw_bytes.decode("utf-8", errors="ignore")
         return status, headers_lower, set_cookies, body
+
+
+INLINE_SCRIPT_RE = re.compile(r"(?is)<script(?![^>]*\bsrc\s*=)[^>]*>(.*?)</script>")
+SCRIPT_SRC_RE = re.compile(r"""(?is)<script[^>]*\bsrc\s*=\s*['"]([^'"]+)['"]""")
+BEARER_LITERAL_RE = re.compile(r"""(?i)\bBearer\s+([A-Za-z0-9._-]{20,})\b""")
+
+
+def _scan_js_for_leaks(js_text: str, source_label: str) -> list[Finding]:
+    """Scan inline scripts or same-origin JS bundles for exposed secrets, Bearer tokens, and PII."""
+    findings = [
+        f for f in scan_text(js_text, target=source_label, language_hint="javascript")
+        if f.rule_id != "SEC-HIGH-ENTROPY" and f.category in {"secret", "pii"}
+    ]
+    seen_lines = {(f.rule_id, f.line) for f in findings}
+    for m in BEARER_LITERAL_RE.finditer(js_text):
+        tok = m.group(1)
+        if _is_placeholder(tok):
+            continue
+        line = _line_number_at(js_text, m.start())
+        if ("WEB-JS-BEARER-LEAK", line) in seen_lines:
+            continue
+        seen_lines.add(("WEB-JS-BEARER-LEAK", line))
+        findings.append(
+            Finding(
+                rule_id="WEB-JS-BEARER-LEAK",
+                category="secret",
+                severity="HIGH",
+                title="Hardcoded Bearer Authorization Token in Client Script",
+                description="Client-side JavaScript contains a literal Bearer token accessible to any browser visitor.",
+                remediation="Remove static Bearer tokens from frontend code and exchange credentials via secure backend sessions.",
+                target=source_label,
+                line=line,
+                snippet_masked=f"Bearer {mask_secret(tok)}",
+                soc2_controls=["CC6.1", "CC6.6"],
+                gdpr_articles=["Art. 32"],
+                confidence=0.9,
+            )
+        )
+    return findings
 
 
 def scan_domain(domain_or_url: str, *, timeout: float = 10.0, respect_robots: bool = True) -> ScanResult:
@@ -1091,6 +1130,7 @@ def scan_domain(domain_or_url: str, *, timeout: float = 10.0, respect_robots: bo
     meta: dict[str, Any] = {"host": host, "base_url": base_url}
 
     robots_allowed = True
+    rp: urllib.robotparser.RobotFileParser | None = None
     if respect_robots:
         rp = urllib.robotparser.RobotFileParser()
         try:
@@ -1100,6 +1140,7 @@ def scan_domain(domain_or_url: str, *, timeout: float = 10.0, respect_robots: bo
             meta["robots_txt_present"] = True
         except Exception:
             meta["robots_txt_present"] = False
+            rp = None
             robots_allowed = True
     meta["robots_allowed"] = robots_allowed
 
@@ -1108,6 +1149,7 @@ def scan_domain(domain_or_url: str, *, timeout: float = 10.0, respect_robots: bo
     findings.extend(tls_findings)
 
     bytes_scanned = 0
+    files_scanned = 1
     if robots_allowed:
         try:
             status, hdrs, cookies, body = _http_fetch(base_url, timeout=timeout)
@@ -1243,7 +1285,78 @@ def scan_domain(domain_or_url: str, *, timeout: float = 10.0, respect_robots: bo
                 f for f in scan_text(body, target=host, language_hint="html")
                 if f.category in {"secret", "pii"} and f.rule_id != "SEC-HIGH-ENTROPY"
             ]
+            existing_keys = {(f.rule_id, f.line, f.snippet_masked) for f in html_findings}
             findings.extend(html_findings[:10])
+
+            # Passive inline <script> and up to 2 same-origin .js bundles check (<= 250 KB each)
+            for idx, m_inline in enumerate(INLINE_SCRIPT_RE.finditer(body), start=1):
+                if idx > 8:
+                    break
+                js_chunk = m_inline.group(1)
+                if len(js_chunk.strip()) < 12:
+                    continue
+                for jf in _scan_js_for_leaks(js_chunk, f"{host}#inline-script-{idx}"):
+                    key = (jf.rule_id, jf.line, jf.snippet_masked)
+                    if key not in existing_keys:
+                        existing_keys.add(key)
+                        findings.append(jf)
+
+            js_urls: list[str] = []
+            for m_src in SCRIPT_SRC_RE.finditer(body):
+                resolved = urllib.parse.urljoin(base_url, m_src.group(1).strip())
+                parsed_js = urllib.parse.urlsplit(resolved)
+                if parsed_js.scheme == "https" and (parsed_js.hostname or "").lower() == host:
+                    if ".js" in parsed_js.path.lower() and resolved not in js_urls:
+                        js_urls.append(resolved)
+                if len(js_urls) >= 2:
+                    break
+
+            js_bundles_scanned: list[str] = []
+            for js_url in js_urls:
+                if rp is not None and not rp.can_fetch(USER_AGENT, js_url):
+                    continue
+                try:
+                    js_status, _, _, js_body = _http_fetch(js_url, timeout=min(timeout, 6.0), max_bytes=256_000)
+                    if js_status == 200 and js_body:
+                        files_scanned += 1
+                        bytes_scanned += len(js_body.encode("utf-8", errors="ignore"))
+                        js_bundles_scanned.append(js_url)
+                        for jf in _scan_js_for_leaks(js_body, js_url)[:8]:
+                            findings.append(jf)
+                except Exception:
+                    continue
+            meta["js_bundles_scanned"] = js_bundles_scanned
+
+            # Passive WordPress public user enumeration check (only if WP detected & robots allows)
+            if is_wp:
+                wp_users_url = f"https://{host}/wp-json/wp/v2/users"
+                if rp is None or rp.can_fetch(USER_AGENT, wp_users_url):
+                    try:
+                        wp_status, _, _, wp_body = _http_fetch(wp_users_url, timeout=min(timeout, 6.0), max_bytes=128_000)
+                        if wp_status == 200 and wp_body.lstrip().startswith("["):
+                            wp_users = json.loads(wp_body)
+                            if isinstance(wp_users, list) and wp_users and isinstance(wp_users[0], dict) and (
+                                "slug" in wp_users[0] or "name" in wp_users[0]
+                            ):
+                                sample_slug = str(wp_users[0].get("slug") or wp_users[0].get("name") or "user")[:24]
+                                meta["wp_users_exposed"] = len(wp_users)
+                                findings.append(
+                                    Finding(
+                                        rule_id="WP-PUBLIC-USER-ENUM",
+                                        category="web_security",
+                                        severity="HIGH",
+                                        title="WordPress REST API Exposes Public User Logins (/wp-json/wp/v2/users)",
+                                        description=f"Unauthenticated GET {wp_users_url} returned {len(wp_users)} author/user records (e.g. '{sample_slug}'), aiding brute-force and phishing.",
+                                        remediation="Restrict `/wp-json/wp/v2/users` for unauthenticated requests or disable user-enumeration endpoints.",
+                                        target=host,
+                                        snippet_masked=f"exposed_users={len(wp_users)} sample={sample_slug}",
+                                        soc2_controls=["CC6.1", "CC7.1"],
+                                        gdpr_articles=["Art. 32", "Art. 5(1)(c)"],
+                                        confidence=0.96,
+                                    )
+                                )
+                    except Exception:
+                        pass
 
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             meta["http_error"] = str(exc)
@@ -1296,7 +1409,7 @@ def scan_domain(domain_or_url: str, *, timeout: float = 10.0, respect_robots: bo
         started_at=started,
         finished_at=utc_now_iso(),
         duration_ms=elapsed_ms,
-        files_scanned=1,
+        files_scanned=files_scanned,
         bytes_scanned=bytes_scanned,
         risk_score=risk_score,
         grade=grade,
