@@ -1,0 +1,57 @@
+name: "GuardRail Security & Compliance Scan"
+description: "Zero-dependency AST, secret, PII, and AI/MCP guardrail scanner exporting SARIF 2.1.0 and SOC2/GDPR compliance summaries."
+author: "GuardRail Security"
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  target:
+    description: "Directory path, https://domain, or owner/repo to audit."
+    required: false
+    default: "."
+  fail-on:
+    description: "Minimum severity threshold to fail CI (none, low, medium, high, critical)."
+    required: false
+    default: "none"
+  sarif-output:
+    description: "Output path for SARIF 2.1.0 report."
+    required: false
+    default: "guardrail-report.sarif.json"
+  markdown-output:
+    description: "Output path for Markdown summary report."
+    required: false
+    default: "guardrail-report.md"
+
+outputs:
+  sarif-file:
+    description: "Path to generated SARIF 2.1.0 file."
+    value: ${{ steps.run-scan.outputs.sarif_file }}
+  markdown-file:
+    description: "Path to generated Markdown summary file."
+    value: ${{ steps.run-scan.outputs.markdown_file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python 3.12
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Run GuardRail Security Scan (SARIF + Markdown)
+      id: run-scan
+      shell: bash
+      run: |
+        set +e
+        python "${{ github.action_path }}/mvp/cli.py" scan "${{ inputs.target }}" \
+          --format sarif --output "${{ inputs.sarif-output }}" --fail-on none
+        python "${{ github.action_path }}/mvp/cli.py" scan "${{ inputs.target }}" \
+          --format md --output "${{ inputs.markdown-output }}" --fail-on "${{ inputs.fail-on }}"
+        EXIT_CODE=$?
+        echo "sarif_file=${{ inputs.sarif-output }}" >> "$GITHUB_OUTPUT"
+        echo "markdown_file=${{ inputs.markdown-output }}" >> "$GITHUB_OUTPUT"
+        if [ -f "${{ inputs.markdown-output }}" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "${{ inputs.markdown-output }}" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$EXIT_CODE"
