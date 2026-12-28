@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "guardrail-security"
+version = "1.0.0"
+description = "Zero-dependency Python AST, secret, PII, and MCP/AI-skill compliance scanner with SARIF 2.1.0 and SOC2/GDPR evidence export."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Nikita Kondratskyi", email = "udjinkrab@gmail.com" }]
+keywords = ["security", "compliance", "soc2", "gdpr", "sarif", "mcp", "pii", "secrets-scanner"]
+dependencies = []
+
+[project.urls]
+Homepage = "https://udjinkrab-prog.github.io/"
+Repository = "https://github.com/udjinkrab-prog/guardrail-security"
+
+[project.scripts]
+guardrail-scan = "mvp.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mvp*"]
