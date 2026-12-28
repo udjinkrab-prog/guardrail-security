@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: guardrail-security
+    runtime: python
+    plan: free
+    buildCommand: "python -m unittest discover -s mvp/tests -v"
+    startCommand: "python -m mvp.server --host 0.0.0.0 --port $PORT"
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
