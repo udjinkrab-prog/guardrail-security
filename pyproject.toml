@@ -19,6 +19,7 @@ Repository = "https://github.com/udjinkrab-prog/guardrail-security"
 
 [project.scripts]
 guardrail-scan = "mvp.cli:main"
+guardrail-mcp-proxy = "mvp.mcp_proxy:main"
 
 [tool.setuptools.packages.find]
 include = ["mvp*"]

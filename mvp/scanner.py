@@ -687,6 +687,10 @@ def scan_text(text: str, target: str = "<snippet>", *, language_hint: str | None
         var_name, val = match.group(1), match.group(2)
         if _is_placeholder(val):
             continue
+        # Ignore benign HTML widget data-* attributes such as Trustpilot data-token="uuid"
+        prefix = text[max(0, match.start() - 6) : match.start()].lower()
+        if var_name.lower() == "token" and prefix.endswith("data-"):
+            continue
         line = _line_number_at(text, match.start())
         _add(
             Finding(
@@ -962,7 +966,7 @@ def scan_directory(root_path: str | Path, *, max_files: int = 1500, max_file_byt
             continue
         files_scanned += 1
         bytes_scanned += len(raw.encode("utf-8", errors="ignore"))
-        rel = str(file_path.relative_to(root)) if root.is_dir() else file_path.name
+        rel = file_path.relative_to(root).as_posix() if root.is_dir() else file_path.name
         file_findings = scan_text(raw, target=rel)
         is_test_file = any(part in {"tests", "test", "__tests__"} for part in Path(rel).parts) or Path(rel).name.startswith("test_")
         for f in file_findings:

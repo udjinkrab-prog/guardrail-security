@@ -237,6 +237,11 @@ class TestEvidenceAndDirectory(unittest.TestCase):
         self.assertEqual(res.metadata.get("wp_users_exposed"), 1)
         self.assertEqual(res.metadata.get("js_bundles_scanned"), ["https://wp-agency.example/static/app.js"])
 
+    def test_ignores_html_data_token_widget_attribute(self) -> None:
+        html = '<div class="trustpilot-widget" data-locale="en-US" data-token="557f431b-9f8b-4b46-90b6-7c05bc9b6ba6"></div>'
+        res = scan_snippet(html, target_name="index.html", language_hint="html")
+        self.assertFalse(any(f.rule_id == "SEC-HARDCODED-ASSIGN" for f in res.findings))
+
     def test_pipeline_hot_lead_filtering_and_cli(self) -> None:
         self.assertTrue(is_giant_brand("Wordfence Security", "https://wordfence.com"))
         self.assertFalse(is_giant_brand("Makai Labs", "https://makailabs.com"))
