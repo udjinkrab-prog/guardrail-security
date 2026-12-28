@@ -20,11 +20,31 @@ class ProspectTarget:
     company_name: str
     contact_role: str = "CTO / Head of Engineering"
     recipient_hint: str = "security-team@company.example"
+    source_origin: str = ""
 
 
 def _safe_slug(text: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", text.strip().lower()).strip("_")
     return slug[:64] or "prospect"
+
+
+def _pick_top_finding(scan_result: ScanResult) -> dict[str, str]:
+    sev_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+    if not scan_result.findings:
+        return {
+            "severity": "CLEAN",
+            "rule_id": "-",
+            "title": "Public surface baseline passed initial checks",
+            "remediation": "Enable continuous drift & MCP monitoring.",
+        }
+    ranked = sorted(scan_result.findings, key=lambda f: sev_order.get(f.severity, 9))
+    top = ranked[0]
+    return {
+        "severity": top.severity,
+        "rule_id": top.rule_id,
+        "title": top.title,
+        "remediation": top.remediation,
+    }
 
 
 def build_outreach_email(target: ProspectTarget, scan_result: ScanResult) -> str:
@@ -54,6 +74,7 @@ def build_outreach_email(target: ProspectTarget, scan_result: ScanResult) -> str
         "STATUS: DRAFT — REQUIRES HUMAN APPROVAL BEFORE SENDING (NO AUTO-SEND)",
         f"TARGET: {target.target} ({target.target_type})",
         f"TO_ROLE: {target.contact_role}",
+        f"TO_CONTACT: {target.recipient_hint}",
         f"SUBJECT: {subject}",
         "",
         f"Hi {target.contact_role} team at {target.company_name},",
@@ -75,7 +96,8 @@ def build_outreach_email(target: ProspectTarget, scan_result: ScanResult) -> str
         "If helpful, reply 'AUDIT' and I will send the interactive SARIF + remediation checklist for your team.",
         "",
         "Best regards,",
-        "GuardRail Compliance & AI Security Team",
+        "Nikita Kondratskyi — GuardRail Security",
+        "https://udjinkrab-prog.github.io/ | udjinkrab@gmail.com",
         "---",
         "Compliance note: Public-metadata check only. Reply 'OPT-OUT' to exclude your domain from future snapshots.",
     ])
@@ -121,11 +143,14 @@ def generate_prospect_pack(
         "company_name": target.company_name,
         "target": target.target,
         "target_type": target.target_type,
+        "source_origin": target.source_origin,
+        "recipient_hint": target.recipient_hint,
         "scan_id": result.scan_id,
         "risk_score": result.risk_score,
         "grade": result.grade,
         "findings_count": len(result.findings),
         "severity_counts": result.severity_counts(),
+        "top_finding": _pick_top_finding(result),
         "compliance_posture": result.compliance_posture,
         "pack_dir": str(pack_dir),
         "files": {
@@ -137,6 +162,63 @@ def generate_prospect_pack(
         },
         "generated_at": utc_now_iso(),
     }
+
+
+def write_top_prospects_action_list(
+    manifest: dict[str, Any],
+    output_path: Path | str | None = None,
+) -> Path:
+    """Write TOP_PROSPECTS_ACTION_LIST.md sorted by risk_score descending."""
+    packs = list(manifest.get("packs", []))
+    ranked = sorted(
+        packs,
+        key=lambda p: (-int(p.get("risk_score", 0)), -int(p.get("findings_count", 0)), str(p.get("company_name", ""))),
+    )
+    if output_path is None:
+        out_file = DEFAULT_OUTREACH_DIR / "TOP_PROSPECTS_ACTION_LIST.md"
+    else:
+        out_file = Path(output_path)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+
+    lines = [
+        "# GuardRail Security — TOP B2B Prospects Action List ($599/mo Growth Pilot)",
+        "",
+        f"- **Generated at:** `{manifest.get('generated_at', utc_now_iso())}`",
+        f"- **Total audited:** {len(ranked)} | **Sender:** `udjinkrab@gmail.com` | **Site:** https://udjinkrab-prog.github.io/",
+        "- **Criteria:** Growth-stage B2B SaaS, AI/MCP startups & digital agencies extracted from `market_catalog.db` (`Show HN`, `Product Hunt`, `GitHub Breakout`, `Jobicy`, `Remotive`), sorted by highest `risk_score` first.",
+        "",
+        "| # | Company | Target | Risk / Grade | Findings | Top Concrete Risk | Contact (Where to Write) |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for idx, p in enumerate(ranked, start=1):
+        tf = p.get("top_finding") or {}
+        top_txt = f"[{tf.get('severity', '-')}] {tf.get('title', '-')}"
+        contact = p.get("recipient_hint") or "-"
+        lines.append(
+            f"| {idx} | **{p.get('company_name')}** ({p.get('source_origin') or p.get('target_type')}) "
+            f"| `{p.get('target')}` | **{p.get('risk_score')}/100 ({p.get('grade')})** "
+            f"| {p.get('findings_count')} | {top_txt} | `{contact}` |"
+        )
+
+    lines.extend(["", "## Ready-to-Send Outreach Details (Sorted by Risk Score)", ""])
+    for idx, p in enumerate(ranked, start=1):
+        tf = p.get("top_finding") or {}
+        posture = p.get("compliance_posture") or {}
+        files = p.get("files") or {}
+        lines.extend([
+            f"### {idx}. {p.get('company_name')} — Risk {p.get('risk_score')}/100 (Grade {p.get('grade')})",
+            f"- **Source:** {p.get('source_origin') or p.get('target_type')}",
+            f"- **URL / Repo:** `{p.get('target')}`",
+            f"- **Readiness:** SOC2 `{posture.get('soc2_readiness_pct', '-')}%` | GDPR `{posture.get('gdpr_readiness_pct', '-')}%` | AI/MCP Safety `{posture.get('ai_mcp_safety_pct', '-')}%`",
+            f"- **Primary Finding:** **[{tf.get('severity', '-')}] {tf.get('title', '-')}** (`{tf.get('rule_id', '-')}`)",
+            f"- **Where to Write:** `{p.get('recipient_hint', '-')}`",
+            f"- **HTML Audit Report:** `{files.get('html', '')}`",
+            f"- **Email Draft:** `{files.get('email_draft', '')}`",
+            "",
+        ])
+
+    out_file.write_text("\n".join(lines), encoding="utf-8")
+    return out_file
 
 
 def generate_batch_outreach_packs(
@@ -161,6 +243,7 @@ def generate_batch_outreach_packs(
         except Exception as exc:
             errors.append({"target": t.target, "target_type": t.target_type, "error": str(exc)})
 
+    entries.sort(key=lambda p: (-int(p.get("risk_score", 0)), -int(p.get("findings_count", 0))))
     manifest = {
         "generated_at": utc_now_iso(),
         "total_requested": len(targets),
@@ -172,4 +255,6 @@ def generate_batch_outreach_packs(
     manifest_path = out_root / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
     manifest["manifest_path"] = str(manifest_path)
+    action_list_path = write_top_prospects_action_list(manifest, out_root / "TOP_PROSPECTS_ACTION_LIST.md")
+    manifest["action_list_path"] = str(action_list_path)
     return manifest
